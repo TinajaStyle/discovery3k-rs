@@ -211,3 +211,113 @@ pub async fn probe(ip: String, s: Settings) -> Vec<ResultRow> {
     }
     vec![]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+
+    fn settings(mode: &str, port: u16) -> Settings {
+        Settings {
+            filters: "country=Japan".into(),
+            range_text: "0-100".into(),
+            range_start: 0.0,
+            range_end: 100.0,
+            ports: vec![port],
+            ports_text: port.to_string(),
+            sorting: "sequential".into(),
+            concurrence: 1,
+            protocol: "tcp".into(),
+            vpn: false,
+            top_ports: false,
+            mode: mode.into(),
+        }
+    }
+
+    async fn serve_once(payload: &'static [u8]) -> (String, u16) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("listener address");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept scanner");
+            stream
+                .write_all(payload)
+                .await
+                .expect("write fixture response");
+            stream.shutdown().await.expect("close fixture response");
+        });
+        (address.ip().to_string(), address.port())
+    }
+
+    #[tokio::test]
+    async fn ssh_probe_records_only_ssh_greetings() {
+        let (ip, port) = serve_once(b"SSH-2.0-test-server\r\n").await;
+        let rows = probe(ip, settings("ssh", port)).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "ssh");
+        assert_eq!(rows[0].banner, "SSH-2.0-test-server");
+
+        let (ip, port) = serve_once(b"220 this is FTP\r\n").await;
+        assert!(probe(ip, settings("ssh", port)).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ftp_probe_records_only_ftp_greetings() {
+        let (ip, port) = serve_once(b"220 mail.example FTP ready\r\n").await;
+        let rows = probe(ip, settings("ftp", port)).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "ftp");
+        assert_eq!(rows[0].banner, "220 mail.example FTP ready");
+
+        let (ip, port) = serve_once(b"220-mail.example\r\n220 ready\r\n").await;
+        let rows = probe(ip, settings("ftp", port)).await;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].banner.starts_with("220-mail.example"));
+
+        let (ip, port) = serve_once(b"SSH-2.0-test-server\r\n").await;
+        assert!(probe(ip, settings("ftp", port)).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_probe_records_status_and_server_header() {
+        let (ip, port) = serve_once(
+            b"HTTP/1.1 201 Created\r\nServer: fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let rows = probe(ip, settings("http", port)).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "http");
+        assert_eq!(rows[0].code, 201);
+        assert_eq!(rows[0].server, "fixture");
+        assert_eq!(rows[0].status, "open");
+    }
+
+    #[tokio::test]
+    async fn http_probe_marks_the_vpn_timeout_signature_closed() {
+        let (ip, port) = serve_once(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let rows = probe(ip, settings("http", port)).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].code, 500);
+        assert_eq!(rows[0].status, "closed");
+    }
+
+    #[test]
+    fn nmap_parser_filters_protocol_and_requested_ports() {
+        let xml = r#"<?xml version="1.0"?>
+<nmaprun><host><ports>
+<port protocol="tcp" portid="21"><state state="open" reason_ttl="53"/></port>
+<port protocol="udp" portid="53"><state state="open" reason_ttl="44"/></port>
+<port protocol="tcp" portid="22"><state state="closed" reason_ttl="0"/></port>
+</ports></host></nmaprun>"#;
+        let rows = parse_nmap("127.0.0.1".into(), &[21], "tcp", false, xml)
+            .expect("parse fixture Nmap XML");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].port, 21);
+        assert_eq!(rows[0].status, "open");
+        assert_eq!(rows[0].ttl, 53);
+    }
+}
