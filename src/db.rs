@@ -18,15 +18,7 @@ pub fn deploy() -> Result<PathBuf> {
     fs::create_dir_all(&dir)?;
     let db = dir.join("network.db");
     let conn = Connection::open(&db)?;
-    conn.execute_batch("PRAGMA foreign_keys=ON;
-CREATE TABLE IF NOT EXISTS Scans(id INTEGER PRIMARY KEY,filters TEXT,range TEXT,ports TEXT,status TEXT CHECK(status IN ('completed','aborted')),mode TEXT CHECK(mode IN ('nmap','http','https','ssh','ftp','reconnaissance')),sorting TEXT CHECK(sorting IN ('random','sequencial')),protocol TEXT CHECK(protocol IN ('udp','tcp')),abort_ip TEXT,start_time DATETIME,end_time DATETIME);
-CREATE TABLE IF NOT EXISTS IPs(id INTEGER PRIMARY KEY,scan_id INTEGER,ip TEXT UNIQUE,no_ports INTEGER DEFAULT 0,FOREIGN KEY(scan_id) REFERENCES Scans(id) ON DELETE CASCADE);
-CREATE TABLE IF NOT EXISTS Ports(id INTEGER PRIMARY KEY,ip_id INTEGER,number INTEGER,protocol TEXT CHECK(protocol IN ('udp','tcp')),ttl INT DEFAULT 0,service_scan BOOLEAN DEFAULT 0,FOREIGN KEY(ip_id) REFERENCES IPs(id) ON DELETE CASCADE,UNIQUE(ip_id,number));
-CREATE TABLE IF NOT EXISTS HTTP(id INTEGER PRIMARY KEY,port_id INTEGER,status_code INTEGER,headers TEXT,server TEXT,FOREIGN KEY(port_id) REFERENCES Ports(id) ON DELETE CASCADE);
-CREATE TABLE IF NOT EXISTS SSH(id INTEGER PRIMARY KEY,port_id INTEGER,establish_connection BOOLEAN,remote_command BOOLEAN,user TEXT,password TEXT,banner TEXT,FOREIGN KEY(port_id) REFERENCES Ports(id) ON DELETE CASCADE);
-CREATE TABLE IF NOT EXISTS FTP(id INTEGER PRIMARY KEY,port_id INTEGER,banner TEXT,FOREIGN KEY(port_id) REFERENCES Ports(id) ON DELETE CASCADE);
-CREATE INDEX IF NOT EXISTS idx_scan_id ON IPs(scan_id); CREATE INDEX IF NOT EXISTS idx_ip_id ON Ports(ip_id); CREATE INDEX IF NOT EXISTS idx_port_id ON HTTP(port_id);")?;
-    migrate_scan_mode(&conn)?;
+    initialize_schema(&conn)?;
     let ranges = dir.join("ranges.csv");
     if !ranges.is_file() {
         bail!(
@@ -42,6 +34,19 @@ CREATE INDEX IF NOT EXISTS idx_scan_id ON IPs(scan_id); CREATE INDEX IF NOT EXIS
         )?;
     }
     Ok(ranges)
+}
+
+fn initialize_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS Scans(id INTEGER PRIMARY KEY,filters TEXT,range TEXT,ports TEXT,status TEXT CHECK(status IN ('completed','aborted')),mode TEXT CHECK(mode IN ('nmap','http','https','ssh','ftp','reconnaissance')),sorting TEXT CHECK(sorting IN ('random','sequencial')),protocol TEXT CHECK(protocol IN ('udp','tcp')),abort_ip TEXT,start_time DATETIME,end_time DATETIME);
+CREATE TABLE IF NOT EXISTS IPs(id INTEGER PRIMARY KEY,scan_id INTEGER,ip TEXT UNIQUE,no_ports INTEGER DEFAULT 0,FOREIGN KEY(scan_id) REFERENCES Scans(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS Ports(id INTEGER PRIMARY KEY,ip_id INTEGER,number INTEGER,protocol TEXT CHECK(protocol IN ('udp','tcp')),ttl INT DEFAULT 0,service_scan BOOLEAN DEFAULT 0,FOREIGN KEY(ip_id) REFERENCES IPs(id) ON DELETE CASCADE,UNIQUE(ip_id,number));
+CREATE TABLE IF NOT EXISTS HTTP(id INTEGER PRIMARY KEY,port_id INTEGER,status_code INTEGER,headers TEXT,server TEXT,FOREIGN KEY(port_id) REFERENCES Ports(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS SSH(id INTEGER PRIMARY KEY,port_id INTEGER,establish_connection BOOLEAN,remote_command BOOLEAN,user TEXT,password TEXT,banner TEXT,FOREIGN KEY(port_id) REFERENCES Ports(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS FTP(id INTEGER PRIMARY KEY,port_id INTEGER,banner TEXT,FOREIGN KEY(port_id) REFERENCES Ports(id) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS idx_scan_id ON IPs(scan_id); CREATE INDEX IF NOT EXISTS idx_ip_id ON Ports(ip_id); CREATE INDEX IF NOT EXISTS idx_port_id ON HTTP(port_id);")?;
+    migrate_scan_mode(&conn)?;
+    Ok(())
 }
 
 fn migrate_scan_mode(conn: &Connection) -> Result<()> {
@@ -186,4 +191,180 @@ pub fn persist(c: &mut Connection, scan: i64, rows: Vec<ResultRow>) -> Result<()
     }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(mode: &str) -> Settings {
+        Settings {
+            filters: "country=Japan".into(),
+            range_text: "0-100".into(),
+            range_start: 0.0,
+            range_end: 100.0,
+            ports: vec![21],
+            ports_text: "21".into(),
+            sorting: "sequential".into(),
+            concurrence: 1,
+            protocol: "tcp".into(),
+            vpn: false,
+            top_ports: false,
+            mode: mode.into(),
+        }
+    }
+
+    fn result_row(ip: &str, port: u16, kind: &str) -> ResultRow {
+        ResultRow {
+            ip: ip.into(),
+            port,
+            protocol: "tcp".into(),
+            kind: kind.into(),
+            status: "open".into(),
+            ttl: 0,
+            code: 0,
+            headers: String::new(),
+            server: String::new(),
+            banner: String::new(),
+        }
+    }
+
+    fn ftp_row(banner: &str) -> ResultRow {
+        let mut row = result_row("192.0.2.10", 21, "ftp");
+        row.banner = banner.into();
+        row
+    }
+
+    fn assert_database_integrity(conn: &Connection) {
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("run SQLite integrity_check");
+        assert_eq!(integrity, "ok");
+        let foreign_key_violations: i64 = conn
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .expect("run SQLite foreign_key_check");
+        assert_eq!(foreign_key_violations, 0);
+    }
+
+    #[test]
+    fn ftp_persistence_updates_banner_without_duplicate_records() {
+        let mut conn = Connection::open_in_memory().expect("open in-memory database");
+        initialize_schema(&conn).expect("initialize schema");
+        let scan = save_start(&conn, &settings("ftp")).expect("create scan");
+
+        persist(&mut conn, scan, vec![ftp_row("220 first greeting")])
+            .expect("persist first scan result");
+        persist(&mut conn, scan, vec![ftp_row("220 updated greeting")])
+            .expect("update scan result");
+
+        let (ip_count, port_count, ftp_count, banner): (i64, i64, i64, String) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM IPs), (SELECT count(*) FROM Ports), (SELECT count(*) FROM FTP), (SELECT banner FROM FTP)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("read persisted FTP data");
+        assert_eq!((ip_count, port_count, ftp_count), (1, 1, 1));
+        assert_eq!(banner, "220 updated greeting");
+        assert_database_integrity(&conn);
+    }
+
+    #[test]
+    fn nmap_http_and_ssh_persistence_keep_service_data_consistent() {
+        let mut conn = Connection::open_in_memory().expect("open in-memory database");
+        initialize_schema(&conn).expect("initialize schema");
+        let nmap_scan = save_start(&conn, &settings("nmap")).expect("create Nmap scan");
+        let http_scan = save_start(&conn, &settings("http")).expect("create HTTP scan");
+        let ssh_scan = save_start(&conn, &settings("ssh")).expect("create SSH scan");
+
+        let mut nmap = result_row("192.0.2.11", 443, "nmap");
+        nmap.ttl = 61;
+        persist(&mut conn, nmap_scan, vec![nmap]).expect("persist Nmap result");
+
+        let mut http = result_row("192.0.2.12", 80, "http");
+        http.code = 204;
+        http.headers = "content-type: text/plain".into();
+        http.server = "fixture-http".into();
+        persist(&mut conn, http_scan, vec![http]).expect("persist HTTP result");
+
+        let mut ssh = result_row("192.0.2.13", 22, "ssh");
+        ssh.banner = "SSH-2.0-fixture".into();
+        persist(&mut conn, ssh_scan, vec![ssh]).expect("persist SSH result");
+
+        let nmap_values: (String, i64, i64) = conn
+            .query_row(
+                "SELECT Ports.protocol, Ports.ttl, Ports.service_scan FROM Ports JOIN IPs ON IPs.id=Ports.ip_id WHERE IPs.ip='192.0.2.11'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read Nmap port result");
+        assert_eq!(nmap_values, ("tcp".into(), 61, 0));
+
+        let http_values: (i64, String, String) = conn
+            .query_row(
+                "SELECT HTTP.status_code, HTTP.headers, HTTP.server FROM HTTP JOIN Ports ON Ports.id=HTTP.port_id JOIN IPs ON IPs.id=Ports.ip_id WHERE IPs.ip='192.0.2.12'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("read HTTP service result");
+        assert_eq!(
+            http_values,
+            (
+                204,
+                "content-type: text/plain".into(),
+                "fixture-http".into()
+            )
+        );
+
+        let ssh_values: (String, i64, i64, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT SSH.banner, SSH.establish_connection, SSH.remote_command, SSH.user, SSH.password FROM SSH JOIN Ports ON Ports.id=SSH.port_id JOIN IPs ON IPs.id=Ports.ip_id WHERE IPs.ip='192.0.2.13'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .expect("read SSH service result");
+        assert_eq!(ssh_values, ("SSH-2.0-fixture".into(), 0, 0, None, None));
+
+        let mut closed = result_row("192.0.2.12", 80, "nmap");
+        closed.status = "closed".into();
+        persist(&mut conn, http_scan, vec![closed]).expect("remove closed HTTP port");
+        let http_count: i64 = conn
+            .query_row("SELECT count(*) FROM HTTP", [], |row| row.get(0))
+            .expect("count remaining HTTP rows");
+        assert_eq!(http_count, 0);
+        assert_database_integrity(&conn);
+    }
+
+    #[test]
+    fn ftp_mode_migration_preserves_existing_rows_and_foreign_keys() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE Scans(id INTEGER PRIMARY KEY,filters TEXT,range TEXT,ports TEXT,status TEXT CHECK(status IN ('completed','aborted')),mode TEXT CHECK(mode IN ('nmap','http','https','ssh','reconnaissance')),sorting TEXT CHECK(sorting IN ('random','sequencial')),protocol TEXT CHECK(protocol IN ('udp','tcp')),abort_ip TEXT,start_time DATETIME,end_time DATETIME);
+             CREATE TABLE IPs(id INTEGER PRIMARY KEY,scan_id INTEGER,ip TEXT UNIQUE,no_ports INTEGER DEFAULT 0,FOREIGN KEY(scan_id) REFERENCES Scans(id) ON DELETE CASCADE);
+             INSERT INTO Scans(id,filters,range,ports,status,mode,sorting,protocol) VALUES (1,'country=Japan','0-100','21','aborted','ssh','sequencial','tcp');
+             INSERT INTO IPs(id,scan_id,ip) VALUES (1,1,'192.0.2.10');",
+        )
+        .expect("create legacy schema and sample data");
+
+        migrate_scan_mode(&conn).expect("migrate scan mode constraint");
+
+        let (mode, ip): (String, String) = conn
+            .query_row(
+                "SELECT Scans.mode, IPs.ip FROM Scans JOIN IPs ON IPs.scan_id=Scans.id WHERE Scans.id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read preserved rows");
+        assert_eq!(mode, "ssh");
+        assert_eq!(ip, "192.0.2.10");
+        assert_database_integrity(&conn);
+
+        let ftp_scan =
+            save_start(&conn, &settings("ftp")).expect("insert FTP scan after migration");
+        assert!(ftp_scan > 1);
+        assert_database_integrity(&conn);
+    }
 }
