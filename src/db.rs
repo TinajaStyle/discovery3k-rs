@@ -19,12 +19,14 @@ pub fn deploy() -> Result<PathBuf> {
     let db = dir.join("network.db");
     let conn = Connection::open(&db)?;
     conn.execute_batch("PRAGMA foreign_keys=ON;
-CREATE TABLE IF NOT EXISTS Scans(id INTEGER PRIMARY KEY,filters TEXT,range TEXT,ports TEXT,status TEXT CHECK(status IN ('completed','aborted')),mode TEXT CHECK(mode IN ('nmap','http','https','ssh','reconnaissance')),sorting TEXT CHECK(sorting IN ('random','sequencial')),protocol TEXT CHECK(protocol IN ('udp','tcp')),abort_ip TEXT,start_time DATETIME,end_time DATETIME);
+CREATE TABLE IF NOT EXISTS Scans(id INTEGER PRIMARY KEY,filters TEXT,range TEXT,ports TEXT,status TEXT CHECK(status IN ('completed','aborted')),mode TEXT CHECK(mode IN ('nmap','http','https','ssh','ftp','reconnaissance')),sorting TEXT CHECK(sorting IN ('random','sequencial')),protocol TEXT CHECK(protocol IN ('udp','tcp')),abort_ip TEXT,start_time DATETIME,end_time DATETIME);
 CREATE TABLE IF NOT EXISTS IPs(id INTEGER PRIMARY KEY,scan_id INTEGER,ip TEXT UNIQUE,no_ports INTEGER DEFAULT 0,FOREIGN KEY(scan_id) REFERENCES Scans(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS Ports(id INTEGER PRIMARY KEY,ip_id INTEGER,number INTEGER,protocol TEXT CHECK(protocol IN ('udp','tcp')),ttl INT DEFAULT 0,service_scan BOOLEAN DEFAULT 0,FOREIGN KEY(ip_id) REFERENCES IPs(id) ON DELETE CASCADE,UNIQUE(ip_id,number));
 CREATE TABLE IF NOT EXISTS HTTP(id INTEGER PRIMARY KEY,port_id INTEGER,status_code INTEGER,headers TEXT,server TEXT,FOREIGN KEY(port_id) REFERENCES Ports(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS SSH(id INTEGER PRIMARY KEY,port_id INTEGER,establish_connection BOOLEAN,remote_command BOOLEAN,user TEXT,password TEXT,banner TEXT,FOREIGN KEY(port_id) REFERENCES Ports(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS FTP(id INTEGER PRIMARY KEY,port_id INTEGER,banner TEXT,FOREIGN KEY(port_id) REFERENCES Ports(id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS idx_scan_id ON IPs(scan_id); CREATE INDEX IF NOT EXISTS idx_ip_id ON Ports(ip_id); CREATE INDEX IF NOT EXISTS idx_port_id ON HTTP(port_id);")?;
+    migrate_scan_mode(&conn)?;
     let ranges = dir.join("ranges.csv");
     if !ranges.is_file() {
         bail!(
@@ -36,10 +38,28 @@ CREATE INDEX IF NOT EXISTS idx_scan_id ON IPs(scan_id); CREATE INDEX IF NOT EXIS
     if !example.exists() {
         fs::write(
             example,
-            "[config]\nfilters = \"country=Japan\"\nrange = \"33.32-34\"\nports = \"80\"\nsorting = \"random\"\nconcurrence = 5\nprotocol = \"tcp\"\nvpn = false\nbanner = true\n\n[services]\nnmap = true\nhttp = false\nhttps = false\nssh = false\n",
+            "[config]\nfilters = \"country=Japan\"\nrange = \"33.32-34\"\nports = \"80\"\nsorting = \"random\"\nconcurrence = 5\nprotocol = \"tcp\"\nvpn = false\nbanner = true\n\n[services]\nnmap = true\nhttp = false\nhttps = false\nssh = false\nftp = false\n",
         )?;
     }
     Ok(ranges)
+}
+
+fn migrate_scan_mode(conn: &Connection) -> Result<()> {
+    let schema: String = conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='Scans'",
+        [],
+        |row| row.get(0),
+    )?;
+    if schema.contains("'ftp'") {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;
+CREATE TABLE Scans_new(id INTEGER PRIMARY KEY,filters TEXT,range TEXT,ports TEXT,status TEXT CHECK(status IN ('completed','aborted')),mode TEXT CHECK(mode IN ('nmap','http','https','ssh','ftp','reconnaissance')),sorting TEXT CHECK(sorting IN ('random','sequencial')),protocol TEXT CHECK(protocol IN ('udp','tcp')),abort_ip TEXT,start_time DATETIME,end_time DATETIME);
+INSERT INTO Scans_new SELECT id,filters,range,ports,status,mode,sorting,protocol,abort_ip,start_time,end_time FROM Scans;
+DROP TABLE Scans;
+ALTER TABLE Scans_new RENAME TO Scans;
+COMMIT; PRAGMA foreign_keys=ON;")?;
+    Ok(())
 }
 
 pub fn save_start(c: &Connection, s: &Settings) -> Result<i64> {
@@ -142,6 +162,21 @@ pub fn persist(c: &mut Connection, scan: i64, rows: Vec<ResultRow>) -> Result<()
                 )?;
             } else {
                 tx.execute("INSERT INTO SSH(port_id,establish_connection,remote_command,user,password,banner) VALUES (?1,0,0,NULL,NULL,?2)",params![pid,r.banner])?;
+            }
+        } else if r.kind == "ftp" {
+            let id: Option<i64> = tx
+                .query_row("SELECT id FROM FTP WHERE port_id=?1", [pid], |x| x.get(0))
+                .optional()?;
+            if let Some(id) = id {
+                tx.execute(
+                    "UPDATE FTP SET banner=?1 WHERE id=?2",
+                    params![r.banner, id],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO FTP(port_id,banner) VALUES (?1,?2)",
+                    params![pid, r.banner],
+                )?;
             }
         }
         tx.execute(

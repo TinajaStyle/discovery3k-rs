@@ -177,33 +177,37 @@ pub async fn probe(ip: String, s: Settings) -> Vec<ResultRow> {
         }
         return vec![];
     }
-    if s.mode == "ssh" {
-        if let Ok(Ok(mut stream)) =
+    if (s.mode == "ssh" || s.mode == "ftp")
+        && let Ok(Ok(mut stream)) =
             timeout(Duration::from_secs(2), TcpStream::connect((ip.as_str(), p))).await
-        {
-            let mut buf = vec![0; 256];
-            let n = timeout(Duration::from_secs(2), stream.read(&mut buf))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(0);
-            let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
-            if !banner.starts_with("SSH-") {
-                return vec![];
-            }
-            return vec![ResultRow {
-                ip,
-                port: p,
-                protocol: "tcp".into(),
-                kind: "ssh".into(),
-                status: "open".into(),
-                ttl: 0,
-                code: 0,
-                headers: String::new(),
-                server: String::new(),
-                banner,
-            }];
+    {
+        let mut buf = vec![0; 256];
+        let n = timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(0);
+        let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+        let is_service_banner = if s.mode == "ssh" {
+            banner.starts_with("SSH-")
+        } else {
+            banner.starts_with("220 ") || banner.starts_with("220-")
+        };
+        if !is_service_banner {
+            return vec![];
         }
+        return vec![ResultRow {
+            ip,
+            port: p,
+            protocol: "tcp".into(),
+            kind: s.mode,
+            status: "open".into(),
+            ttl: 0,
+            code: 0,
+            headers: String::new(),
+            server: String::new(),
+            banner,
+        }];
     }
     vec![]
 }

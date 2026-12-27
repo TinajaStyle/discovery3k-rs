@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::{fs, path::PathBuf};
 
 #[derive(Parser, Debug)]
-#[command(name="discovery3k", about="a massive port scanner by country, region or city", group(ArgGroup::new("service").args(["nmap", "http", "https", "ssh"]).multiple(false)))]
+#[command(name="discovery3k", about="a massive port scanner by country, region or city", group(ArgGroup::new("service").args(["nmap", "http", "https", "ssh", "ftp"]).multiple(false)))]
 pub struct Args {
     #[arg(short = 'f', long)]
     pub filters: Option<String>,
@@ -35,6 +35,8 @@ pub struct Args {
     pub https: bool,
     #[arg(long)]
     pub ssh: bool,
+    #[arg(long)]
+    pub ftp: bool,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +72,8 @@ struct ServiceValues {
     https: bool,
     #[serde(default)]
     ssh: bool,
+    #[serde(default)]
+    ftp: bool,
 }
 fn default_sort() -> String {
     "sequencial".into()
@@ -97,6 +101,8 @@ pub fn settings(args: Args) -> Result<Settings> {
                 "https"
             } else if cfg.services.ssh {
                 "ssh"
+            } else if cfg.services.ftp {
+                "ftp"
             } else {
                 "reconnaissance"
             };
@@ -121,6 +127,8 @@ pub fn settings(args: Args) -> Result<Settings> {
                 "https"
             } else if args.ssh {
                 "ssh"
+            } else if args.ftp {
+                "ftp"
             } else {
                 "reconnaissance"
             };
