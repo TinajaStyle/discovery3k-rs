@@ -40,7 +40,7 @@ async fn main() -> Result<()> {
     while let Some(rows) = pending.next().await {
         done += 1;
         persist(&mut db, scan, rows)?;
-        if done % 100 == 0 {
+        if done.is_multiple_of(100) {
             eprintln!("Scanned {done}/{count}");
         }
     }

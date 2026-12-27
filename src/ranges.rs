@@ -1,57 +1,201 @@
 use crate::model::{Settings, Span};
 use anyhow::{Context, Result, bail};
+use memmap2::{Mmap, MmapOptions};
 use rand::seq::SliceRandom;
-use serde::Deserialize;
+use rayon::prelude::*;
 use std::{net::Ipv4Addr, path::Path};
 
-#[derive(Deserialize)]
-struct RangeRecord {
-    start: u32,
-    end: u32,
-    domain: String,
-    country: String,
-    region: String,
-    city: String,
+struct FilterPlan {
+    start_column: usize,
+    end_column: usize,
+    column_count: usize,
+    conditions: Vec<(usize, String)>,
 }
 
-pub fn select_ranges(path: &Path, s: &Settings) -> Result<(Vec<Span>, u64, u64)> {
-    let conditions: Vec<_> = s
-        .filters
-        .split(',')
-        .map(|x| x.split_once('=').unwrap())
+fn filter_plan(header: &csv::StringRecord, filters: &str) -> Result<FilterPlan> {
+    let column_index = |name: &str| {
+        header
+            .iter()
+            .position(|column| column == name)
+            .ok_or_else(|| anyhow::anyhow!("ranges.csv is missing the {name} column"))
+    };
+    let start_column = column_index("start")?;
+    let end_column = column_index("end")?;
+    let mut conditions = Vec::new();
+    for filter in filters.split(',') {
+        let (field, value) = filter
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("invalid filter {filter}"))?;
+        conditions.push((column_index(field)?, value.to_string()));
+    }
+    Ok(FilterPlan {
+        start_column,
+        end_column,
+        column_count: header.len(),
+        conditions,
+    })
+}
+
+// CSV records may contain newlines inside quoted fields. Find partition points
+// using CSV quote rules; each resulting byte slice is then parsed by the csv crate.
+fn record_ends(data: &[u8]) -> Result<Vec<usize>> {
+    let mut ends = Vec::new();
+    let mut in_quotes = false;
+    let mut at_field_start = true;
+    let mut cursor = 0;
+
+    while cursor < data.len() {
+        let byte = data[cursor];
+        if in_quotes {
+            if byte == b'"' {
+                if data.get(cursor + 1) == Some(&b'"') {
+                    cursor += 2;
+                    continue;
+                }
+                in_quotes = false;
+            }
+        } else if at_field_start && byte == b'"' {
+            in_quotes = true;
+            at_field_start = false;
+        } else if byte == b',' {
+            at_field_start = true;
+        } else if byte == b'\r' {
+            cursor += usize::from(data.get(cursor + 1) == Some(&b'\n')) + 1;
+            ends.push(cursor);
+            at_field_start = true;
+            continue;
+        } else if byte == b'\n' {
+            ends.push(cursor + 1);
+            at_field_start = true;
+        } else {
+            at_field_start = false;
+        }
+        cursor += 1;
+    }
+
+    if in_quotes {
+        bail!("ranges.csv ends inside a quoted field");
+    }
+    if ends.last().copied() != Some(data.len()) {
+        ends.push(data.len());
+    }
+    Ok(ends)
+}
+
+fn partition_ranges(data: &[u8], requested_workers: usize) -> Result<Vec<std::ops::Range<usize>>> {
+    let ends = record_ends(data)?;
+    let Some(&data_start) = ends.first() else {
+        return Ok(Vec::new());
+    };
+    let record_count = ends.len().saturating_sub(1);
+    if record_count == 0 {
+        return Ok(Vec::new());
+    }
+    let workers = requested_workers.max(1).min(record_count);
+    let mut boundaries = vec![data_start];
+    let mut end_index = 1;
+    for worker in 1..workers {
+        let target = data_start + (data.len() - data_start) * worker / workers;
+        while end_index < ends.len()
+            && (ends[end_index] < target || ends[end_index] <= *boundaries.last().unwrap())
+        {
+            end_index += 1;
+        }
+        if let Some(&boundary) = ends.get(end_index)
+            && boundary < data.len()
+        {
+            boundaries.push(boundary);
+            end_index += 1;
+        }
+    }
+    boundaries.push(data.len());
+    Ok(boundaries
+        .windows(2)
+        .filter_map(|pair| (pair[0] < pair[1]).then_some(pair[0]..pair[1]))
+        .collect())
+}
+
+fn collect_matching(data: &[u8], plan: &FilterPlan) -> Result<(Vec<Span>, u64)> {
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .from_reader(data);
+    let mut row = csv::StringRecord::new();
+    let mut spans = Vec::new();
+    let mut total = 0u64;
+    while reader.read_record(&mut row)? {
+        if row.len() != plan.column_count {
+            bail!(
+                "CSV row has {} columns; expected {}",
+                row.len(),
+                plan.column_count
+            );
+        }
+        let start: u32 = row
+            .get(plan.start_column)
+            .context("CSV row is missing start")?
+            .parse()
+            .context("bad range start")?;
+        let end: u32 = row
+            .get(plan.end_column)
+            .context("CSV row is missing end")?
+            .parse()
+            .context("bad range end")?;
+        let matches = plan
+            .conditions
+            .iter()
+            .all(|(column, value)| row.get(*column) == Some(value.as_str()));
+        if matches {
+            if end < start {
+                bail!("Invalid range in CSV row");
+            }
+            total += u64::from(end - start) + 1;
+            spans.push(Span { start, end });
+        }
+    }
+    Ok((spans, total))
+}
+
+fn parallel_filter(
+    data: &[u8],
+    plan: &FilterPlan,
+    requested_workers: usize,
+) -> Result<(Vec<Span>, u64)> {
+    let partitions = partition_ranges(data, requested_workers)?;
+    let results: Vec<Result<(Vec<Span>, u64)>> = partitions
+        .par_iter()
+        .map(|range| collect_matching(&data[range.clone()], plan))
         .collect();
     let mut spans = Vec::new();
     let mut total = 0u64;
-    let mut reader = csv::Reader::from_path(path)
-        .with_context(|| format!("opening ranges.csv at {}", path.display()))?;
-    for (line_no, record) in reader.deserialize::<RangeRecord>().enumerate() {
-        let record = record.with_context(|| {
-            format!(
-                "invalid CSV record in {} at line {}",
-                path.display(),
-                line_no + 2
-            )
-        })?;
-        let matches = conditions.iter().all(|(k, v)| {
-            let field = match *k {
-                "domain" => &record.domain,
-                "country" => &record.country,
-                "region" => &record.region,
-                _ => &record.city,
-            };
-            field == v
-        });
-        if matches {
-            if record.end < record.start {
-                bail!("Invalid range at line {}", line_no + 2)
-            }
-            total += u64::from(record.end - record.start) + 1;
-            spans.push(Span {
-                start: record.start,
-                end: record.end,
-            });
-        }
+    for result in results {
+        let (mut part_spans, part_total) = result?;
+        spans.append(&mut part_spans);
+        total += part_total;
     }
+    Ok((spans, total))
+}
+
+fn mapped_file(path: &Path) -> Result<Mmap> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("opening ranges.csv at {}", path.display()))?;
+    if file.metadata()?.len() == 0 {
+        bail!("ranges.csv is empty");
+    }
+    // Safety: ranges.csv is treated as read-only input and must not be modified
+    // while the scan is reading it. The mapping is never exposed for mutation.
+    unsafe { MmapOptions::new().map(&file) }.context("mapping ranges.csv")
+}
+
+fn select_ranges_with_workers(
+    path: &Path,
+    s: &Settings,
+    workers: usize,
+) -> Result<(Vec<Span>, u64, u64)> {
+    let data = mapped_file(path)?;
+    let mut header_reader = csv::Reader::from_reader(&data[..]);
+    let header = header_reader.headers()?.clone();
+    let plan = filter_plan(&header, &s.filters)?;
+    let (mut spans, total) = parallel_filter(&data, &plan, workers)?;
     if spans.is_empty() {
         bail!("No matches for these filters")
     }
@@ -82,6 +226,13 @@ pub fn select_ranges(path: &Path, s: &Settings) -> Result<(Vec<Span>, u64, u64)>
         skip = 0;
     }
     Ok((selected, total, end.saturating_sub(start)))
+}
+
+pub fn select_ranges(path: &Path, s: &Settings) -> Result<(Vec<Span>, u64, u64)> {
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    select_ranges_with_workers(path, s, workers)
 }
 
 fn ipstr(n: u32) -> String {
@@ -116,4 +267,103 @@ pub fn ips(spans: &[Span]) -> impl Iterator<Item = String> + '_ {
         .flat_map(|sp| sp.start..=sp.end)
         .filter(|n| n & 255 != 0 && n & 255 != 255)
         .map(ipstr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CSV: &[u8] = b"start,end,domain,country,region,city\r\n\
+16777216,16777471,JP,Japan,Tokyo,Tokyo\r\n\
+16777472,16778239,US,\"United, States\",\"North,\r\nCoast\",\"Metro \"\"One\"\"\"\r\n\
+16778240,16779263,JP,Japan,Osaka,\"New\nTown\"\r\n\
+16779264,16781311,JP,Japan,Kyoto,Kyoto";
+
+    fn plan_for(data: &[u8], filters: &str) -> (usize, FilterPlan) {
+        let mut reader = csv::Reader::from_reader(data);
+        let header = reader.headers().expect("header parses").clone();
+        let header_end = record_ends(data).expect("record boundaries parse")[0];
+        (
+            header_end,
+            filter_plan(&header, filters).expect("filter fields exist"),
+        )
+    }
+
+    #[test]
+    fn parallel_filter_matches_serial_with_general_csv_records() {
+        let (header_end, plan) = plan_for(CSV, "country=Japan");
+        let serial = collect_matching(&CSV[header_end..], &plan).expect("serial parse");
+        let parallel = parallel_filter(CSV, &plan, 4).expect("parallel parse");
+        assert_eq!(parallel.0.len(), serial.0.len());
+        assert_eq!(parallel.1, serial.1);
+        for (parallel_span, serial_span) in parallel.0.iter().zip(&serial.0) {
+            assert_eq!(parallel_span.start, serial_span.start);
+            assert_eq!(parallel_span.end, serial_span.end);
+        }
+        assert_eq!(parallel.0.len(), 3);
+    }
+
+    #[test]
+    fn parallel_filter_handles_more_workers_than_records_and_final_line_without_newline() {
+        let input = b"start,end,domain,country,region,city\n1,4,JP,Japan,Tokyo,Tokyo\n5,8,JP,Japan,Osaka,Osaka";
+        let (header_end, plan) = plan_for(input, "country=Japan");
+        let serial = collect_matching(&input[header_end..], &plan).expect("serial parse");
+        let parallel = parallel_filter(input, &plan, 16).expect("parallel parse");
+        assert_eq!(parallel.1, serial.1);
+        assert_eq!(parallel.0.len(), serial.0.len());
+        for (parallel_span, serial_span) in parallel.0.iter().zip(&serial.0) {
+            assert_eq!(parallel_span.start, serial_span.start);
+            assert_eq!(parallel_span.end, serial_span.end);
+        }
+    }
+
+    #[test]
+    fn parallel_filter_handles_cr_only_record_terminators() {
+        let input = b"start,end,domain,country,region,city\r1,4,JP,Japan,Tokyo,Tokyo\r5,8,JP,Japan,Osaka,Osaka";
+        let (header_end, plan) = plan_for(input, "country=Japan");
+        let serial = collect_matching(&input[header_end..], &plan).expect("serial parse");
+        let parallel = parallel_filter(input, &plan, 2).expect("parallel parse");
+        assert_eq!(parallel.1, serial.1);
+        assert_eq!(parallel.0.len(), serial.0.len());
+        for (parallel_span, serial_span) in parallel.0.iter().zip(&serial.0) {
+            assert_eq!(parallel_span.start, serial_span.start);
+            assert_eq!(parallel_span.end, serial_span.end);
+        }
+    }
+
+    #[test]
+    #[ignore = "set DISCOVERY3K_TEST_RANGES to compare the full local ranges.csv"]
+    fn parallel_filter_matches_full_ranges_dataset() {
+        use std::time::Instant;
+
+        let path = std::env::var_os("DISCOVERY3K_TEST_RANGES")
+            .expect("set DISCOVERY3K_TEST_RANGES to a full ranges.csv path");
+        let data = mapped_file(Path::new(&path)).expect("map full range CSV");
+        let mut header_reader = csv::Reader::from_reader(&data[..]);
+        let header = header_reader.headers().expect("read CSV header").clone();
+        let header_end = record_ends(&data).expect("find CSV boundaries")[0];
+        let plan = filter_plan(&header, "country=Japan").expect("build filter plan");
+
+        let serial_start = Instant::now();
+        let serial = collect_matching(&data[header_end..], &plan).expect("serial parse");
+        let serial_time = serial_start.elapsed();
+
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let parallel_start = Instant::now();
+        let parallel = parallel_filter(&data, &plan, workers).expect("parallel parse");
+        let parallel_time = parallel_start.elapsed();
+
+        assert_eq!(parallel.1, serial.1);
+        assert_eq!(parallel.0.len(), serial.0.len());
+        for (parallel_span, serial_span) in parallel.0.iter().zip(&serial.0) {
+            assert_eq!(parallel_span.start, serial_span.start);
+            assert_eq!(parallel_span.end, serial_span.end);
+        }
+        eprintln!(
+            "full CSV: serial={serial_time:?}, parallel={parallel_time:?}, workers={workers}, matching_rows={}",
+            serial.0.len()
+        );
+    }
 }
