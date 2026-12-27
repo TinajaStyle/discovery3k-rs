@@ -1,0 +1,67 @@
+mod cli;
+mod db;
+mod model;
+mod ranges;
+mod scanner;
+
+use crate::{
+    cli::{Args, settings},
+    db::{deploy, open_db, persist, save_start},
+    ranges::{host_count, ips, select_ranges},
+    scanner::probe,
+};
+use anyhow::{Result, bail};
+use clap::Parser;
+use futures_util::{StreamExt, stream};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    let ranges_path = deploy()?;
+    let s = settings(args)?;
+    let (spans, total, wanted) = select_ranges(&ranges_path, &s)?;
+    let count = host_count(&spans);
+    eprintln!(
+        "IPs matching filters: {total}; ranges selected: {}; IPs to inspect: {count}",
+        spans.len()
+    );
+    if s.mode == "reconnaissance" {
+        return Ok(());
+    }
+    if s.mode == "nmap" && libc_uid() != 0 {
+        bail!("It is necessary to run the program as root for nmap scan")
+    }
+    let mut db = open_db()?;
+    let scan = save_start(&db, &s)?;
+    let mut done = 0u64;
+    let mut pending = stream::iter(ips(&spans))
+        .map(|host| probe(host, s.clone()))
+        .buffer_unordered(s.concurrence);
+    while let Some(rows) = pending.next().await {
+        done += 1;
+        persist(&mut db, scan, rows)?;
+        if done % 100 == 0 {
+            eprintln!("Scanned {done}/{count}");
+        }
+    }
+    db.execute(
+        "UPDATE Scans SET status='completed',end_time=datetime('now') WHERE id=?1",
+        [scan],
+    )?;
+    eprintln!(
+        "Completed {done} hosts ({wanted} selected IP slots). Result saved to ~/.discovery3k/network.db"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn libc_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+#[cfg(not(unix))]
+fn libc_uid() -> u32 {
+    1
+}

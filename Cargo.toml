@@ -1,0 +1,23 @@
+[package]
+name = "discovery3k"
+version = "1.2.1"
+edition = "2024"
+description = "A massive port scanner by country, region or city"
+
+[[bin]]
+name = "discovery3k"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+csv = "=1.4.0"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+ping = { version = "=0.10.0", features = ["tokio"] }
+quick-xml = "=0.43.0"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "process", "io-util", "time"] }
+toml = "0.8"
