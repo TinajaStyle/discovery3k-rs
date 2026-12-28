@@ -1,42 +1,62 @@
 use crate::model::Settings;
-use anyhow::{Context, Result, anyhow, bail};
-use clap::{ArgGroup, Parser};
+use anyhow::{Context, Result, bail};
+use clap::{Args as ClapArgs, Parser, Subcommand};
 use serde::Deserialize;
-use std::{fs, path::PathBuf};
+use std::{fs, net::Ipv4Addr, path::PathBuf};
 
 #[derive(Parser, Debug)]
-#[command(name="discovery3k", about="a massive port scanner by country, region or city", group(ArgGroup::new("service").args(["nmap", "http", "https", "ssh", "ftp"]).multiple(false)))]
+#[command(
+    name = "discovery3k",
+    about = "a massive port scanner by country, region or city"
+)]
 pub struct Args {
-    #[arg(short = 'f', long)]
-    pub filters: Option<String>,
-    #[arg(short = 'r', long = "range")]
-    pub range: Option<String>,
-    #[arg(short = 'p', long)]
-    pub ports: Option<String>,
-    #[arg(short = 's', long, default_value = "sequencial")]
-    pub sorting: String,
-    #[arg(short = 't', long, default_value_t = 2)]
-    pub concurrence: usize,
-    #[arg(short = 'P', long, default_value = "tcp")]
-    pub protocol: String,
-    #[arg(long = "no-banner")]
-    pub no_banner: bool,
-    #[arg(long)]
-    pub vpn: bool,
-    #[arg(long)]
-    pub top_ports: bool,
     #[arg(long)]
     pub config: Option<PathBuf>,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    Recon {
+        #[command(flatten)]
+        common: CommonArgs,
+        #[arg(long, value_name = "IPv4")]
+        ip: Option<Ipv4Addr>,
+    },
+    Nmap(ScanArgs),
+    Http(ScanArgs),
+    Https(ScanArgs),
+    Ssh(ScanArgs),
+    Ftp(ScanArgs),
+}
+
+#[derive(ClapArgs, Debug)]
+pub struct ScanArgs {
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(ClapArgs, Debug)]
+pub struct CommonArgs {
+    #[arg(short = 'f', long)]
+    filters: Option<String>,
+    #[arg(short = 'r', long = "range")]
+    range: Option<String>,
+    #[arg(short = 'p', long)]
+    ports: Option<String>,
+    #[arg(short = 's', long, default_value = "sequencial")]
+    sorting: String,
+    #[arg(short = 't', long, default_value_t = 2)]
+    concurrence: usize,
+    #[arg(short = 'P', long, default_value = "tcp")]
+    protocol: String,
+    #[arg(long = "no-banner")]
+    no_banner: bool,
     #[arg(long)]
-    pub nmap: bool,
+    vpn: bool,
     #[arg(long)]
-    pub http: bool,
-    #[arg(long)]
-    pub https: bool,
-    #[arg(long)]
-    pub ssh: bool,
-    #[arg(long)]
-    pub ftp: bool,
+    top_ports: bool,
 }
 
 #[derive(Deserialize)]
@@ -89,8 +109,12 @@ fn default_true() -> bool {
 }
 
 pub fn settings(args: Args) -> Result<Settings> {
-    let (filters, range, ports, sorting, concurrence, protocol, vpn, banner, top, mode) =
-        if let Some(path) = args.config {
+    let Args { config, command } = args;
+    let (filters, range, ports, sorting, concurrence, protocol, vpn, banner, top, mode, lookup_ip) =
+        if let Some(path) = config {
+            if command.is_some() {
+                bail!("--config cannot be combined with a subcommand");
+            }
             let cfg: FileConfig =
                 toml::from_str(&fs::read_to_string(path).context("reading config")?)?;
             let mode = if cfg.services.nmap {
@@ -117,33 +141,40 @@ pub fn settings(args: Args) -> Result<Settings> {
                 cfg.config.banner,
                 cfg.config.top_ports,
                 mode.to_string(),
+                None,
             )
         } else {
-            let mode = if args.nmap {
-                "nmap"
-            } else if args.http {
-                "http"
-            } else if args.https {
-                "https"
-            } else if args.ssh {
-                "ssh"
-            } else if args.ftp {
-                "ftp"
-            } else {
-                "reconnaissance"
+            let (mode, lookup_ip, common) = match command {
+                Some(Command::Recon { common, ip }) => ("reconnaissance", ip, common),
+                Some(Command::Nmap(args)) => ("nmap", None, args.common),
+                Some(Command::Http(args)) => ("http", None, args.common),
+                Some(Command::Https(args)) => ("https", None, args.common),
+                Some(Command::Ssh(args)) => ("ssh", None, args.common),
+                Some(Command::Ftp(args)) => ("ftp", None, args.common),
+                None => bail!("choose a subcommand or provide --config"),
             };
+            let filters = required_or_lookup_default(
+                common.filters,
+                "--filters",
+                lookup_ip.is_some(),
+                "country=Japan",
+            )?;
+            let range =
+                required_or_lookup_default(common.range, "--range", lookup_ip.is_some(), "0-100")?;
+            let ports =
+                required_or_lookup_default(common.ports, "--ports", lookup_ip.is_some(), "80")?;
             (
-                args.filters
-                    .ok_or_else(|| anyhow!("--filters is required"))?,
-                args.range.ok_or_else(|| anyhow!("--range is required"))?,
-                args.ports.ok_or_else(|| anyhow!("--ports is required"))?,
-                args.sorting,
-                args.concurrence,
-                args.protocol,
-                args.vpn,
-                !args.no_banner,
-                args.top_ports,
+                filters,
+                range,
+                ports,
+                common.sorting,
+                common.concurrence,
+                common.protocol,
+                common.vpn,
+                !common.no_banner,
+                common.top_ports,
                 mode.to_string(),
+                lookup_ip,
             )
         };
     if concurrence == 0 || concurrence > 1000 {
@@ -206,5 +237,19 @@ pub fn settings(args: Args) -> Result<Settings> {
         vpn,
         top_ports: top,
         mode,
+        lookup_ip,
     })
+}
+
+fn required_or_lookup_default(
+    value: Option<String>,
+    flag: &str,
+    is_ip_lookup: bool,
+    lookup_default: &str,
+) -> Result<String> {
+    match value {
+        Some(value) => Ok(value),
+        None if is_ip_lookup => Ok(lookup_default.to_string()),
+        None => bail!("{flag} is required"),
+    }
 }

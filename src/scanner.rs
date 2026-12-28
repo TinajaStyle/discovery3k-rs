@@ -231,6 +231,7 @@ mod tests {
             vpn: false,
             top_ports: false,
             mode: mode.into(),
+            lookup_ip: None,
         }
     }
 

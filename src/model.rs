@@ -1,3 +1,5 @@
+use std::net::Ipv4Addr;
+
 #[derive(Clone)]
 pub struct Settings {
     pub filters: String,
@@ -12,6 +14,7 @@ pub struct Settings {
     pub vpn: bool,
     pub top_ports: bool,
     pub mode: String,
+    pub lookup_ip: Option<Ipv4Addr>,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Span {

@@ -22,11 +22,13 @@ fn filter_plan(header: &csv::StringRecord, filters: &str) -> Result<FilterPlan> 
     let start_column = column_index("start")?;
     let end_column = column_index("end")?;
     let mut conditions = Vec::new();
-    for filter in filters.split(',') {
-        let (field, value) = filter
-            .split_once('=')
-            .ok_or_else(|| anyhow::anyhow!("invalid filter {filter}"))?;
-        conditions.push((column_index(field)?, value.to_string()));
+    if !filters.is_empty() {
+        for filter in filters.split(',') {
+            let (field, value) = filter
+                .split_once('=')
+                .ok_or_else(|| anyhow::anyhow!("invalid filter {filter}"))?;
+            conditions.push((column_index(field)?, value.to_string()));
+        }
     }
     Ok(FilterPlan {
         start_column,
@@ -34,6 +36,23 @@ fn filter_plan(header: &csv::StringRecord, filters: &str) -> Result<FilterPlan> 
         column_count: header.len(),
         conditions,
     })
+}
+
+fn parse_range(record: &csv::StringRecord, plan: &FilterPlan) -> Result<(u32, u32)> {
+    let start: u32 = record
+        .get(plan.start_column)
+        .context("CSV row is missing start")?
+        .parse()
+        .context("bad range start")?;
+    let end: u32 = record
+        .get(plan.end_column)
+        .context("CSV row is missing end")?
+        .parse()
+        .context("bad range end")?;
+    if end < start {
+        bail!("Invalid range in CSV row");
+    }
+    Ok((start, end))
 }
 
 // CSV records may contain newlines inside quoted fields. Find partition points
@@ -130,16 +149,7 @@ fn collect_matching(data: &[u8], plan: &FilterPlan) -> Result<(Vec<Span>, u64)> 
                 plan.column_count
             );
         }
-        let start: u32 = row
-            .get(plan.start_column)
-            .context("CSV row is missing start")?
-            .parse()
-            .context("bad range start")?;
-        let end: u32 = row
-            .get(plan.end_column)
-            .context("CSV row is missing end")?
-            .parse()
-            .context("bad range end")?;
+        let (start, end) = parse_range(&row, plan)?;
         let matches = plan
             .conditions
             .iter()
@@ -184,6 +194,57 @@ fn mapped_file(path: &Path) -> Result<Mmap> {
     // Safety: ranges.csv is treated as read-only input and must not be modified
     // while the scan is reading it. The mapping is never exposed for mutation.
     unsafe { MmapOptions::new().map(&file) }.context("mapping ranges.csv")
+}
+
+pub struct IpRangeMatch {
+    pub start: u32,
+    pub end: u32,
+    pub domain: String,
+    pub country: String,
+    pub region: String,
+    pub city: String,
+}
+
+pub fn find_ip_range(path: &Path, ip: Ipv4Addr) -> Result<Option<IpRangeMatch>> {
+    let data = mapped_file(path)?;
+    let mut reader = csv::Reader::from_reader(&data[..]);
+    let header = reader.headers()?.clone();
+    let plan = filter_plan(&header, "")?;
+    let column = |name: &str| header.iter().position(|field| field == name);
+    let domain_column = column("domain");
+    let country_column = column("country");
+    let region_column = column("region");
+    let city_column = column("city");
+    let target = u32::from(ip);
+
+    for record in reader.records() {
+        let record = record?;
+        if record.len() != plan.column_count {
+            bail!(
+                "CSV row has {} columns; expected {}",
+                record.len(),
+                plan.column_count
+            );
+        }
+        let (start, end) = parse_range(&record, &plan)?;
+        if (start..=end).contains(&target) {
+            let value = |index: Option<usize>| {
+                index
+                    .and_then(|index| record.get(index))
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            return Ok(Some(IpRangeMatch {
+                start,
+                end,
+                domain: value(domain_column),
+                country: value(country_column),
+                region: value(region_column),
+                city: value(city_column),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 fn select_ranges_with_workers(

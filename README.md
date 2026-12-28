@@ -73,13 +73,19 @@ mode requires the `nmap` executable and the privileges required by your selected
 HTTPS, and SSH modes use ordinary TCP connections.
 
 ```sh
-discovery3k -f country=Japan -r 33-34 -p 80 --http
+discovery3k http -f country=Japan -r 33-34 -p 80
+discovery3k recon --ip 203.0.113.10
 discovery3k --config ~/.discovery3k/config_example.toml
 ```
+
+In reconnaissance mode, `--ip` reports the CSV range containing the IPv4
+address and its domain/country/region/city fields. This lookup searches the
+full CSV and ignores the filter and percentage range. If a service mode is
+selected, `--ip` is ignored and that scan runs as usual.
 
 The SSH and FTP probes connect to the selected TCP port and record a service
 only when the server returns a matching greeting banner (`SSH-` or FTP `220`).
 SSH authentication and remote command checks are currently reported as false.
-Use `--ftp` (or set `ftp = true` under `[services]` in the config) to run the
-FTP probe. For example, `discovery3k -f country=Japan -r 33-34 -p 21 --ftp`.
+Use the `ftp` subcommand (or set `ftp = true` under `[services]` in the config)
+to run the FTP probe. For example, `discovery3k ftp -f country=Japan -r 33-34 -p 21`.
 `--vpn` uses an ICMP library and no longer requires a system `ping` executable.

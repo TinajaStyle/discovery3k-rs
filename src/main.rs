@@ -7,7 +7,7 @@ mod scanner;
 use crate::{
     cli::{Args, settings},
     db::{deploy, open_db, persist, save_start},
-    ranges::{host_count, ips, select_ranges},
+    ranges::{find_ip_range, host_count, ips, select_ranges},
     scanner::probe,
 };
 use anyhow::{Result, bail};
@@ -19,15 +19,37 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let ranges_path = deploy()?;
     let s = settings(args)?;
+    if s.mode == "reconnaissance" {
+        if let Some(ip) = s.lookup_ip {
+            if let Some(range) = find_ip_range(&ranges_path, ip)? {
+                println!(
+                    "{ip} is in {}-{} (domain={}, country={}, region={}, city={})",
+                    std::net::Ipv4Addr::from(range.start),
+                    std::net::Ipv4Addr::from(range.end),
+                    range.domain,
+                    range.country,
+                    range.region,
+                    range.city
+                );
+            } else {
+                println!("No range contains {ip}");
+            }
+        } else {
+            let (spans, total, _) = select_ranges(&ranges_path, &s)?;
+            let count = host_count(&spans);
+            eprintln!(
+                "IPs matching filters: {total}; ranges selected: {}; IPs to inspect: {count}",
+                spans.len()
+            );
+        }
+        return Ok(());
+    }
     let (spans, total, wanted) = select_ranges(&ranges_path, &s)?;
     let count = host_count(&spans);
     eprintln!(
         "IPs matching filters: {total}; ranges selected: {}; IPs to inspect: {count}",
         spans.len()
     );
-    if s.mode == "reconnaissance" {
-        return Ok(());
-    }
     if s.mode == "nmap" && libc_uid() != 0 {
         bail!("It is necessary to run the program as root for nmap scan")
     }

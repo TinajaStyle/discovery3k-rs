@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS HTTP(id INTEGER PRIMARY KEY,port_id INTEGER,status_co
 CREATE TABLE IF NOT EXISTS SSH(id INTEGER PRIMARY KEY,port_id INTEGER,establish_connection BOOLEAN,remote_command BOOLEAN,user TEXT,password TEXT,banner TEXT,FOREIGN KEY(port_id) REFERENCES Ports(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS FTP(id INTEGER PRIMARY KEY,port_id INTEGER,banner TEXT,FOREIGN KEY(port_id) REFERENCES Ports(id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS idx_scan_id ON IPs(scan_id); CREATE INDEX IF NOT EXISTS idx_ip_id ON Ports(ip_id); CREATE INDEX IF NOT EXISTS idx_port_id ON HTTP(port_id);")?;
-    migrate_scan_mode(&conn)?;
+    migrate_scan_mode(conn)?;
     Ok(())
 }
 
@@ -211,6 +211,7 @@ mod tests {
             vpn: false,
             top_ports: false,
             mode: mode.into(),
+            lookup_ip: None,
         }
     }
 
