@@ -79,9 +79,12 @@ discovery3k --config ~/.discovery3k/config_example.toml
 ```
 
 In reconnaissance mode, `--ip` reports the CSV range containing the IPv4
-address and its domain/country/region/city fields. This lookup searches the
-full CSV and ignores the filter and percentage range. If a service mode is
-selected, `--ip` is ignored and that scan runs as usual.
+address and its domain/country/region/city fields. It also reports sequential
+percentage ranges from the IP's position through the end of its CSV range for
+its country and city filters, so you can use those `-f` and `-r` values in a
+scan. The lookup searches the full CSV and ignores filter and percentage range
+options. If a service mode is selected, `--ip` is ignored and that scan runs as
+usual.
 
 The SSH and FTP probes connect to the selected TCP port and record a service
 only when the server returns a matching greeting banner (`SSH-` or FTP `220`).

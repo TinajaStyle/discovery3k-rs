@@ -203,6 +203,19 @@ pub struct IpRangeMatch {
     pub country: String,
     pub region: String,
     pub city: String,
+    pub country_window: Option<PercentWindow>,
+    pub city_window: Option<PercentWindow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PercentWindow {
+    pub start_percent: f64,
+    pub end_percent: f64,
+}
+
+struct CategoryPercentWindows {
+    country: Option<PercentWindow>,
+    city: Option<PercentWindow>,
 }
 
 pub fn find_ip_range(path: &Path, ip: Ipv4Addr) -> Result<Option<IpRangeMatch>> {
@@ -234,17 +247,104 @@ pub fn find_ip_range(path: &Path, ip: Ipv4Addr) -> Result<Option<IpRangeMatch>> 
                     .unwrap_or_default()
                     .to_owned()
             };
-            return Ok(Some(IpRangeMatch {
+            let mut found = IpRangeMatch {
                 start,
                 end,
                 domain: value(domain_column),
                 country: value(country_column),
                 region: value(region_column),
                 city: value(city_column),
-            }));
+                country_window: None,
+                city_window: None,
+            };
+            let windows = category_percent_windows(&data, target, &found.country, &found.city)?;
+            found.country_window = windows.country;
+            found.city_window = windows.city;
+            return Ok(Some(found));
         }
     }
     Ok(None)
+}
+
+fn category_percent_windows(
+    data: &[u8],
+    target: u32,
+    country: &str,
+    city: &str,
+) -> Result<CategoryPercentWindows> {
+    let mut reader = csv::Reader::from_reader(data);
+    let header = reader.headers()?.clone();
+    let plan = filter_plan(&header, "")?;
+    let column_index = |name: &str| {
+        header
+            .iter()
+            .position(|field| field == name)
+            .ok_or_else(|| anyhow::anyhow!("ranges.csv is missing the {name} column"))
+    };
+    let country_column = column_index("country")?;
+    let city_column = column_index("city")?;
+    let mut country_total = 0u64;
+    let mut city_total = 0u64;
+    let mut country_positions = None;
+    let mut city_positions = None;
+
+    for record in reader.records() {
+        let record = record?;
+        if record.len() != plan.column_count {
+            bail!(
+                "CSV row has {} columns; expected {}",
+                record.len(),
+                plan.column_count
+            );
+        }
+        let (start, end) = parse_range(&record, &plan)?;
+        let count = u64::from(end - start) + 1;
+        if record.get(country_column) == Some(country) {
+            if (start..=end).contains(&target) {
+                country_positions = Some((
+                    country_total + u64::from(target - start),
+                    country_total + u64::from(end - start),
+                ));
+            }
+            country_total += count;
+        }
+        if record.get(city_column) == Some(city) {
+            if (start..=end).contains(&target) {
+                city_positions = Some((
+                    city_total + u64::from(target - start),
+                    city_total + u64::from(end - start),
+                ));
+            }
+            city_total += count;
+        }
+    }
+
+    Ok(CategoryPercentWindows {
+        country: country_positions
+            .and_then(|(start, end)| covering_percent_window(start, end, country_total)),
+        city: city_positions
+            .and_then(|(start, end)| covering_percent_window(start, end, city_total)),
+    })
+}
+
+fn covering_percent_window(
+    start_position: u64,
+    end_position: u64,
+    total: u64,
+) -> Option<PercentWindow> {
+    if total == 0 {
+        return None;
+    }
+    let precision = 100_000_000.0;
+    let start_percent =
+        (start_position as f64 / total as f64 * 100.0 * precision).floor() / precision;
+    let end_percent = (((end_position + 1) as f64 / total as f64 * 100.0 * precision).ceil()
+        / precision)
+        .min(100.0);
+    (start_percent < end_percent).then_some(PercentWindow {
+        start_percent,
+        end_percent,
+    })
 }
 
 fn select_ranges_with_workers(
@@ -390,6 +490,49 @@ mod tests {
             assert_eq!(parallel_span.start, serial_span.start);
             assert_eq!(parallel_span.end, serial_span.end);
         }
+    }
+
+    #[test]
+    fn percentage_windows_cover_target_in_country_and_city_orderings() {
+        let input = b"start,end,domain,country,region,city\n\
+0,999,JP,Japan,Osaka,Osaka\n\
+1000,1999,JP,Japan,Tokyo,Tokyo\n\
+2000,3999,JP,Japan,Tokyo,Tokyo\n\
+4000,4999,US,United States,California,Tokyo\n";
+        let windows =
+            category_percent_windows(input, 2500, "Japan", "Tokyo").expect("compute windows");
+        assert_eq!(
+            windows.country,
+            Some(PercentWindow {
+                start_percent: 62.5,
+                end_percent: 100.0
+            })
+        );
+        assert_eq!(
+            windows.city,
+            Some(PercentWindow {
+                start_percent: 37.5,
+                end_percent: 75.0
+            })
+        );
+    }
+
+    #[test]
+    fn percentage_window_tracks_target_and_containing_range_end() {
+        assert_eq!(
+            covering_percent_window(0, 255, 256),
+            Some(PercentWindow {
+                start_percent: 0.0,
+                end_percent: 100.0
+            })
+        );
+        assert_eq!(
+            covering_percent_window(999, 999, 1000),
+            Some(PercentWindow {
+                start_percent: 99.9,
+                end_percent: 100.0
+            })
+        );
     }
 
     #[test]

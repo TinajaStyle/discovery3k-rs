@@ -31,6 +31,22 @@ async fn main() -> Result<()> {
                     range.region,
                     range.city
                 );
+                if let Some(window) = range.country_window {
+                    println!(
+                        "Country range: use -f {} -r {:.8}-{:.8} -s sequential",
+                        shell_quote(&format!("country={}", range.country)),
+                        window.start_percent,
+                        window.end_percent,
+                    );
+                }
+                if let Some(window) = range.city_window {
+                    println!(
+                        "City range: use -f {} -r {:.8}-{:.8} -s sequential",
+                        shell_quote(&format!("city={}", range.city)),
+                        window.start_percent,
+                        window.end_percent,
+                    );
+                }
             } else {
                 println!("No range contains {ip}");
             }
@@ -74,6 +90,10 @@ async fn main() -> Result<()> {
         "Completed {done} hosts ({wanted} selected IP slots). Result saved to ~/.discovery3k/network.db"
     );
     Ok(())
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 #[cfg(unix)]
