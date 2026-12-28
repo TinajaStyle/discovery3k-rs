@@ -18,13 +18,8 @@ pub struct Args {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    Recon {
-        #[command(flatten)]
-        common: CommonArgs,
-        #[arg(long, value_name = "IPv4")]
-        ip: Option<Ipv4Addr>,
-    },
-    Nmap(ScanArgs),
+    Recon(ReconArgs),
+    Nmap(NmapArgs),
     Http(ScanArgs),
     Https(ScanArgs),
     Ssh(ScanArgs),
@@ -35,6 +30,26 @@ pub enum Command {
 pub struct ScanArgs {
     #[command(flatten)]
     common: CommonArgs,
+}
+
+#[derive(ClapArgs, Debug)]
+pub struct NmapArgs {
+    #[command(flatten)]
+    common: CommonArgs,
+    #[arg(long)]
+    top_ports: bool,
+}
+
+#[derive(ClapArgs, Debug)]
+pub struct ReconArgs {
+    #[arg(short = 'f', long)]
+    filters: Option<String>,
+    #[arg(short = 'r', long = "range")]
+    range: Option<String>,
+    #[arg(short = 's', long, default_value = "sequencial")]
+    sorting: String,
+    #[arg(long, value_name = "IPv4")]
+    ip: Option<Ipv4Addr>,
 }
 
 #[derive(ClapArgs, Debug)]
@@ -55,8 +70,6 @@ pub struct CommonArgs {
     no_banner: bool,
     #[arg(long)]
     vpn: bool,
-    #[arg(long)]
-    top_ports: bool,
 }
 
 #[derive(Deserialize)]
@@ -144,13 +157,27 @@ pub fn settings(args: Args) -> Result<Settings> {
                 None,
             )
         } else {
-            let (mode, lookup_ip, common) = match command {
-                Some(Command::Recon { common, ip }) => ("reconnaissance", ip, common),
-                Some(Command::Nmap(args)) => ("nmap", None, args.common),
-                Some(Command::Http(args)) => ("http", None, args.common),
-                Some(Command::Https(args)) => ("https", None, args.common),
-                Some(Command::Ssh(args)) => ("ssh", None, args.common),
-                Some(Command::Ftp(args)) => ("ftp", None, args.common),
+            let (mode, lookup_ip, common, top) = match command {
+                Some(Command::Recon(args)) => (
+                    "reconnaissance",
+                    args.ip,
+                    CommonArgs {
+                        filters: args.filters,
+                        range: args.range,
+                        ports: None,
+                        sorting: args.sorting,
+                        concurrence: default_conc(),
+                        protocol: default_protocol(),
+                        no_banner: false,
+                        vpn: false,
+                    },
+                    false,
+                ),
+                Some(Command::Nmap(args)) => ("nmap", None, args.common, args.top_ports),
+                Some(Command::Http(args)) => ("http", None, args.common, false),
+                Some(Command::Https(args)) => ("https", None, args.common, false),
+                Some(Command::Ssh(args)) => ("ssh", None, args.common, false),
+                Some(Command::Ftp(args)) => ("ftp", None, args.common, false),
                 None => bail!("choose a subcommand or provide --config"),
             };
             let filters = required_or_lookup_default(
@@ -161,8 +188,13 @@ pub fn settings(args: Args) -> Result<Settings> {
             )?;
             let range =
                 required_or_lookup_default(common.range, "--range", lookup_ip.is_some(), "0-100")?;
-            let ports =
-                required_or_lookup_default(common.ports, "--ports", lookup_ip.is_some(), "80")?;
+            let ports = if mode == "reconnaissance" {
+                String::new()
+            } else {
+                common
+                    .ports
+                    .ok_or_else(|| anyhow::anyhow!("--ports is required"))?
+            };
             (
                 filters,
                 range,
@@ -172,7 +204,7 @@ pub fn settings(args: Args) -> Result<Settings> {
                 common.protocol,
                 common.vpn,
                 !common.no_banner,
-                common.top_ports,
+                top,
                 mode.to_string(),
                 lookup_ip,
             )
@@ -198,20 +230,25 @@ pub fn settings(args: Args) -> Result<Settings> {
             bail!("Invalid filter {p}; use domain|country|region|city=value");
         }
     }
-    let mut parsed = Vec::new();
-    for p in ports.split(',') {
-        let n: u16 = p.parse().context("Invalid port")?;
-        if n == 0 {
-            bail!("Invalid port: 0");
+    let parsed = if mode == "reconnaissance" {
+        Vec::new()
+    } else {
+        let mut parsed = Vec::new();
+        for p in ports.split(',') {
+            let n: u16 = p.parse().context("Invalid port")?;
+            if n == 0 {
+                bail!("Invalid port: 0");
+            }
+            parsed.push(n);
         }
-        parsed.push(n);
-    }
-    if mode != "nmap" && parsed.len() > 1 {
-        bail!("Multiple ports for nmap scanning");
-    }
-    if top && parsed.len() > 1 {
-        bail!("Multiple ports scanning incompatible with --top-ports");
-    }
+        if mode != "nmap" && parsed.len() > 1 {
+            bail!("Multiple ports are only supported by the nmap subcommand");
+        }
+        if top && parsed.len() > 1 {
+            bail!("Multiple ports scanning incompatible with --top-ports");
+        }
+        parsed
+    };
     let (a, b) = if let Some((a, b)) = range.split_once('-') {
         (a.parse::<f64>()?, b.parse::<f64>()?)
     } else {
